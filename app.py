@@ -1,17 +1,17 @@
-import io
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
 import warnings
 import pandas as pd
-import requests
 import streamlit as st
 import yfinance as yf
 
 warnings.filterwarnings("ignore")
 
-st.set_page_config(page_title="Nifty 1000 Combined Stock Scanner", layout="wide")
+st.set_page_config(page_title="Combined Stock Scanner", layout="wide")
 st.title("📈 कंबाइंड स्टॉक स्कैनर (वॉल्यूम स्पाइक + इनसाइड बार्स)")
 st.caption("यह सिर्फ़ शैक्षणिक/रिसर्च टूल है, निवेश सलाह नहीं।")
 
-# ---------------- साइडबार सेटिंग्स (UI से बदलने के लिए) ----------------
+# ---------------- साइडबार सेटिंग्स ----------------
 st.sidebar.header("⚙️ स्कैनर सेटिंग्स")
 
 st.sidebar.subheader("1. स्पाइक कैंडल (मदर बार)")
@@ -35,67 +35,53 @@ EMA_RISING = st.sidebar.checkbox("EMA ऊपर चढ़ रही हो", val
 
 st.sidebar.subheader("3. जोखिम प्रबंधन (Risk)")
 STOP_MODE = st.sidebar.selectbox("स्टॉप-लॉस मोड", ["mother", "inside"])
-MAX_RISK_PCT = st.sidebar.number_input("अधिकतम जोखिम चेतावनी (%)", 1, 30, 10)
 CAPITAL = st.sidebar.number_input("कुल पूँजी (₹)", 10000, 10000000, 500000, step=50000)
 RISK_PER_TRADE_PCT = st.sidebar.number_input("प्रति ट्रेड जोखिम (%)", 0.5, 5.0, 1.0, step=0.5)
 
-# ---------------- NSE से लाइव स्टॉक लिस्ट लाने का फ़ंक्शन ----------------
-@st.cache_data(ttl=86400)
-def fetch_nse_list(list_type: str) -> list[str]:
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    urls = {
-        "Nifty 50": "https://nseindia.com",
-        "Nifty 500": "https://nseindia.com",
-        "Nifty Total Market (~750 स्टॉक्स)": "https://nseindia.com",
-        "NSE All Equity (~2000+ स्टॉक्स - Top 1000 चुनें)": "https://nseindia.com",
-    }
-    try:
-        resp = requests.get(urls[list_type], headers=headers, timeout=10)
-        resp.raise_for_status()
-        df = pd.read_csv(io.StringIO(resp.text))
-        col = "Symbol" if "Symbol" in df.columns else "SYMBOL"
-        symbols = df[col].dropna().astype(str).str.strip().str.upper().tolist()
-        if "Top 1000" in list_type:
-            return symbols[:1000]
-        return symbols
-    except Exception as e:
-        st.error(f"NSE से लिस्ट लोड नहीं हो पाई: {e}")
-        return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "SBIN"]
+# ---------------- सिंबल पार्सर और डिफ़ॉल्ट लिस्ट ----------------
+def parse_symbols(raw_text: str) -> list[str]:
+    names = []
+    for x in raw_text.replace(",", " ").split():
+        x = x.strip().upper().replace("NSE:", "").replace("BSE:", "")
+        if x.endswith(".NS") or x.endswith(".BO"):
+            x = x.rsplit(".", 1)[0]
+        names.append(x)
+    skip = {"SYMBOL", "SYMBOLS", "TICKER", "TICKERS", ""}
+    seen, clean = set(), []
+    for n in names:
+        if n not in skip and n not in seen:
+            seen.add(n)
+            clean.append(n)
+    return clean
 
-# ---------------- सिंबल चुनने का विकल्प ----------------
+def load_repo_symbols() -> list[str]:
+    for fname in ["symbols.txt", "symbols.csv"]:
+        if os.path.exists(fname):
+            with open(fname, "r", encoding="utf-8-sig") as f:
+                return parse_symbols(f.read())
+    return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "SBIN"]
+
 st.subheader("🔍 स्टॉक्स की लिस्ट चुनें")
 source_option = st.radio(
     "कहाँ से स्टॉक्स स्कैन करने हैं?",
-    [
-        "Nifty Total Market (~750 स्टॉक्स)",
-        "NSE All Equity (~2000+ स्टॉक्स - Top 1000 चुनें)",
-        "Nifty 500",
-        "Nifty 50",
-        "कस्टम लिस्ट (फ़ाइल अपलोड या टाइप करें)"
-    ],
+    ["मेरी सेव की हुई लिस्ट (GitHub symbols.txt)", "कस्टम लिस्ट (नई फ़ाइल अपलोड या टाइप करें)"],
     horizontal=True
 )
 
 symbols = []
-if source_option == "कस्टम लिस्ट (फ़ाइल अपलोड या टाइप करें)":
+if source_option == "मेरी सेव की हुई लिस्ट (GitHub symbols.txt)":
+    symbols = load_repo_symbols()
+    st.success(f"✅ आपकी सेव की हुई लिस्ट से कुल **{len(symbols)} स्टॉक्स** लोड हो गए हैं।")
+else:
     col1, col2 = st.columns(2)
     with col1:
         uploaded_file = st.file_uploader("Symbols की .txt या .csv फ़ाइल अपलोड करें", type=["txt", "csv"])
     with col2:
-        manual_symbols = st.text_area(
-            "स्टॉक के नाम लिखें (कॉमा या स्पेस से अलग करें)",
-            value="RELIANCE, TCS, INFY, HDFCBANK, SBIN"
-        )
+        manual_symbols = st.text_area("स्टॉक के नाम लिखें", value="RELIANCE, TCS, INFY, HDFCBANK, SBIN")
     raw_text = manual_symbols
     if uploaded_file is not None:
         raw_text += " " + uploaded_file.getvalue().decode("utf-8-sig")
-    for x in raw_text.replace(",", " ").split():
-        x = x.strip().upper().replace("NSE:", "").replace("BSE:", "").replace(".NS", "").replace(".BO", "")
-        if x and x not in {"SYMBOL", "SYMBOLS", "TICKER"} and x not in symbols:
-            symbols.append(x)
-else:
-    symbols = fetch_nse_list(source_option)
-    st.info(f"✅ **{source_option}** से कुल **{len(symbols)} स्टॉक्स** लोड हो गए हैं।")
+    symbols = parse_symbols(raw_text)
 
 # ---------------- डेटा और एनालिसिस लॉजिक ----------------
 @st.cache_data(ttl=3600)
@@ -136,9 +122,7 @@ def spike_metrics(df: pd.DataFrame, i: int) -> dict | None:
 
     return {
         "vol_x_avg": float(ratio),
-        "vol_x_6m_high": float(vol.iloc[i] / history.max()),
         "move_pct": float(move),
-        "base_range_pct": float((base["High"].max() - base_low) / base_low * 100),
     }
 
 def analyze(df: pd.DataFrame) -> dict | None:
@@ -147,7 +131,7 @@ def analyze(df: pd.DataFrame) -> dict | None:
     df = df.copy()
     df["ema"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
     df = df.reset_index()
-    date_col = df.columns
+    date_col = df.columns[0]
     H, L, C, V = df["High"], df["Low"], df["Close"], df["Volume"]
     last = len(df) - 1
 
@@ -230,10 +214,22 @@ def analyze(df: pd.DataFrame) -> dict | None:
     if not candidates:
         return None
     candidates.sort(key=lambda c: (c["stage"] != "match", c["days_ago"]))
-    return candidates
+    return candidates[0]
 
-# ---------------- स्कैन बटन ----------------
-if st.button("🚀 स्कैन शुरू करें", type="primary"):
+def scan_one(sym: str):
+    try:
+        df = load_data(sym, SUFFIX)
+        if df is None or df.empty:
+            return ("no_data", sym, None)
+        r = analyze(df)
+        if r:
+            return (r["stage"], sym, {"symbol": sym, **r})
+        return ("none", sym, None)
+    except Exception:
+        return ("no_data", sym, None)
+
+# ---------------- तेज़ स्कैन बटन (Multi-threading) ----------------
+if st.button("🚀 तेज़ स्कैन शुरू करें", type="primary"):
     if not symbols:
         st.warning("कृपया कम से कम एक स्टॉक सिंबल चुनें।")
     else:
@@ -241,5 +237,21 @@ if st.button("🚀 स्कैन शुरू करें", type="primary"):
         status_text = st.empty()
         matches, watch, no_data = [], [], []
 
-        for k, sym in enumerate(symbols, 1):
-            status_text.text(f"स्कैन हो रहा है ({k}/{len(symbols)}): {sym}")
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            futures = {executor.submit(scan_one, sym): sym for sym in symbols}
+            for k, future in enumerate(as_completed(futures), 1):
+                stage, sym, row = future.result()
+                status_text.text(f"स्कैन हो रहा है ({k}/{len(symbols)})...")
+                progress_bar.progress(k / len(symbols))
+                if stage == "match":
+                    matches.append(row)
+                elif stage == "watch":
+                    watch.append(row)
+                elif stage == "no_data":
+                    no_data.append(sym)
+
+        status_text.text("✅ स्कैन पूरा हुआ!")
+        st.divider()
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("कुल स्कैन", len(symbols))
