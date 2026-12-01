@@ -42,7 +42,7 @@ def parse_symbols(raw_text: str) -> list[str]:
     for x in raw_text.replace(",", " ").split():
         x = x.strip().upper().replace("NSE:", "").replace("BSE:", "")
         if x.endswith(".NS") or x.endswith(".BO"):
-            x = x.rsplit(".", 1)
+            x = x[:-3]
         names.append(x)
     skip = {"SYMBOL", "SYMBOLS", "TICKER", "TICKERS", ""}
     seen, clean = set(), []
@@ -104,7 +104,8 @@ def fetch_all_data(sym_list: tuple[str, ...], suffix: str) -> dict[str, pd.DataF
         if raw is None or raw.empty:
             continue
         if len(batch) == 1:
-            sym = batch.replace(suffix, "")
+            t = next(iter(batch))
+            sym = t.replace(suffix, "")
             df = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
             if not df.empty:
                 data_map[sym] = df
@@ -154,8 +155,8 @@ def analyze(df: pd.DataFrame) -> dict | None:
         return None
     df = df.copy()
     df["ema"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
-    df = df.reset_index()
-    date_col = df.columns
+    dates = df.index
+    df = df.reset_index(drop=True)
     H, L, C, V = df["High"], df["Low"], df["Close"], df["Volume"]
     last = len(df) - 1
 
@@ -218,7 +219,7 @@ def analyze(df: pd.DataFrame) -> dict | None:
 
         candidates.append({
             "stage": stage,
-            "spike_date": pd.Timestamp(df[date_col][i]).date(),
+            "spike_date": pd.Timestamp(dates[i]).date(),
             "days_ago": last - i,
             "vol_x_avg": round(sm["vol_x_avg"], 1),
             "move_%": round(sm["move_pct"], 1),
@@ -238,7 +239,7 @@ def analyze(df: pd.DataFrame) -> dict | None:
     if not candidates:
         return None
     candidates.sort(key=lambda c: (c["stage"] != "match", c["days_ago"]))
-    return candidates
+    return next(iter(candidates))
 
 if st.button("🚀 स्कैन शुरू करें", type="primary"):
     if not symbols:
@@ -253,4 +254,3 @@ if st.button("🚀 स्कैन शुरू करें", type="primary"):
                 if df is None or df.empty:
                     no_data.append(sym)
                     continue
-                r = analyze(df)
