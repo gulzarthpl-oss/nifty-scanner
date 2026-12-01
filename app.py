@@ -11,16 +11,17 @@ st.set_page_config(page_title="Combined Stock Scanner", layout="wide")
 st.title("📈 कंबाइंड स्टॉक स्कैनर (वॉल्यूम स्पाइक + इनसाइड बार्स)")
 st.caption("यह सिर्फ़ शैक्षणिक/रिसर्च टूल है, निवेश सलाह नहीं।")
 
+# ---------------- साइडबार सेटिंग्स ----------------
 st.sidebar.header("⚙️ स्कैनर सेटिंग्स")
 
 st.sidebar.subheader("1. स्पाइक कैंडल (मदर बार)")
 SUFFIX = st.sidebar.selectbox("एक्सचेंज", [".NS", ".BO"], index=0)
 LOOKBACK_BARS = st.sidebar.number_input("आख़िरी कितने दिनों में स्पाइक देखें", 1, 30, 10)
 BASE_DAYS = st.sidebar.number_input("Neglected बेसलाइन दिन", 20, 120, 60)
-VOL_MULTIPLE = st.sidebar.number_input("वॉल्यूम गुना (Baseline Avg का)", 1.5, 10.0, 3.0, step=0.5)
+VOL_MULTIPLE = st.sidebar.number_input("वॉल्यूम गुना (Baseline Avg का)", 1.0, 10.0, 2.5, step=0.5)
 LOOKBACK_HIGH = st.sidebar.number_input("कितने दिनों का हाई वॉल्यूम", 30, 252, 126)
 MAX_BASE_RANGE = st.sidebar.slider("अधिकतम बेस प्राइस रेंज (%)", 10, 100, 50) / 100.0
-MIN_PRICE_MOVE = st.sidebar.number_input("स्पाइक दिन न्यूनतम तेजी (%)", 1.0, 20.0, 3.0, step=0.5)
+MIN_PRICE_MOVE = st.sidebar.number_input("स्पाइक दिन न्यूनतम तेजी (%)", 0.5, 20.0, 2.5, step=0.5)
 CLOSE_POS_MIN = st.sidebar.slider("क्लोज़ पोज़िशन (0.5 = ऊपरी आधा)", 0.1, 1.0, 0.5, step=0.1)
 
 st.sidebar.subheader("2. इनसाइड बार्स और ट्रेंड")
@@ -37,6 +38,7 @@ STOP_MODE = st.sidebar.selectbox("स्टॉप-लॉस मोड", ["mother
 CAPITAL = st.sidebar.number_input("कुल पूँजी (₹)", 10000, 10000000, 500000, step=50000)
 RISK_PER_TRADE_PCT = st.sidebar.number_input("प्रति ट्रेड जोखिम (%)", 0.5, 5.0, 1.0, step=0.5)
 
+# ---------------- सिंबल पार्सर और डिफ़ॉल्ट लिस्ट ----------------
 def parse_symbols(raw_text: str) -> list[str]:
     names = []
     for x in raw_text.replace(",", " ").split():
@@ -93,31 +95,40 @@ else:
         raw_text += " " + uploaded_file.getvalue().decode("utf-8-sig")
     symbols = parse_symbols(raw_text)
 
+# ---------------- सुरक्षित बैच डेटा डाउनलोड ----------------
 @st.cache_data(ttl=3600)
-def fetch_all_data(sym_list: tuple[str, ...], suffix: str) -> dict[str, pd.DataFrame]:
-    tickers = [s + suffix for s in sym_list]
-    data_map = {}
-    batch_size = 100
-    for start in range(0, len(tickers), batch_size):
-        batch = tickers[start:start + batch_size]
-        raw = yf.download(batch, period="2y", interval="1d", group_by="ticker", auto_adjust=False, progress=False, threads=True)
+def download_batch(batch_tickers: tuple[str, ...], suffix: str) -> dict[str, pd.DataFrame]:
+    batch_map = {}
+    try:
+        raw = yf.download(
+            list(batch_tickers),
+            period="1y",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+        )
         if raw is None or raw.empty:
-            continue
-        if len(batch) == 1:
-            t = next(iter(batch))
+            return batch_map
+        for t in batch_tickers:
             sym = t.replace(suffix, "")
-            df = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-            if not df.empty:
-                data_map[sym] = df
-        else:
-            for t in batch:
-                sym = t.replace(suffix, "")
-                if t in raw.columns.get_level_values(0):
-                    df = raw[t].dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-                    if not df.empty:
-                        data_map[sym] = df
-    return data_map
+            try:
+                if isinstance(raw.columns, pd.MultiIndex):
+                    if t not in raw.columns.get_level_values(0):
+                        continue
+                    df = raw[t]
+                else:
+                    df = raw
+                df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+                if not df.empty:
+                    batch_map[sym] = df
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return batch_map
 
+# ---------------- एनालिसिस लॉजिक ----------------
 def spike_metrics(df: pd.DataFrame, i: int) -> dict | None:
     if i < max(LOOKBACK_HIGH, BASE_DAYS) or i < 1:
         return None
@@ -241,16 +252,13 @@ def analyze(df: pd.DataFrame) -> dict | None:
     candidates.sort(key=lambda c: (c["stage"] != "match", c["days_ago"]))
     return next(iter(candidates))
 
+# ---------------- स्कैन बटन ----------------
 if st.button("🚀 स्कैन शुरू करें", type="primary"):
     if not symbols:
         st.warning("कृपया कम से कम एक स्टॉक सिंबल चुनें।")
     else:
-        with st.spinner(f"⏳ {len(symbols)} स्टॉक्स का डेटा डाउनलोड और स्कैन हो रहा है..."):
-            data_map = fetch_all_data(tuple(symbols), SUFFIX)
-            matches, watch, no_data = [], [], []
-
-            for sym in symbols:
-                df = data_map.get(sym)
-                if df is None or df.empty:
-                    no_data.append(sym)
-                    continue
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+        data_map = {}
+        batch_size = 25
+        tickers = [s + SUFFIX for s in symbols]
