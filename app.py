@@ -1,4 +1,5 @@
 import os
+import re
 import warnings
 import pandas as pd
 import requests
@@ -11,16 +12,17 @@ st.set_page_config(page_title="Combined Stock Scanner", layout="wide")
 st.title("📈 कंबाइंड स्टॉक स्कैनर (वॉल्यूम स्पाइक + इनसाइड बार्स)")
 st.caption("यह सिर्फ़ शैक्षणिक/रिसर्च टूल है, निवेश सलाह नहीं।")
 
+# ---------------- साइडबार सेटिंग्स ----------------
 st.sidebar.header("⚙️ स्कैनर सेटिंग्स")
 
 st.sidebar.subheader("1. स्पाइक कैंडल (मदर बार)")
 SUFFIX = st.sidebar.selectbox("एक्सचेंज", [".NS", ".BO"], index=0)
 LOOKBACK_BARS = st.sidebar.number_input("आख़िरी कितने दिनों में स्पाइक देखें", 1, 30, 10)
 BASE_DAYS = st.sidebar.number_input("Neglected बेसलाइन दिन", 20, 120, 60)
-VOL_MULTIPLE = st.sidebar.number_input("वॉल्यूम गुना (Baseline Avg का)", 1.5, 10.0, 3.0, step=0.5)
+VOL_MULTIPLE = st.sidebar.number_input("वॉल्यूम गुना (Baseline Avg का)", 1.0, 10.0, 2.5, step=0.5)
 LOOKBACK_HIGH = st.sidebar.number_input("कितने दिनों का हाई वॉल्यूम", 30, 252, 126)
 MAX_BASE_RANGE = st.sidebar.slider("अधिकतम बेस प्राइस रेंज (%)", 10, 100, 50) / 100.0
-MIN_PRICE_MOVE = st.sidebar.number_input("स्पाइक दिन न्यूनतम तेजी (%)", 1.0, 20.0, 3.0, step=0.5)
+MIN_PRICE_MOVE = st.sidebar.number_input("स्पाइक दिन न्यूनतम तेजी (%)", 0.5, 20.0, 2.5, step=0.5)
 CLOSE_POS_MIN = st.sidebar.slider("क्लोज़ पोज़िशन (0.5 = ऊपरी आधा)", 0.1, 1.0, 0.5, step=0.1)
 
 st.sidebar.subheader("2. इनसाइड बार्स और ट्रेंड")
@@ -34,23 +36,22 @@ EMA_RISING = st.sidebar.checkbox("EMA ऊपर चढ़ रही हो", val
 
 st.sidebar.subheader("3. जोखिम प्रबंधन (Risk)")
 STOP_MODE = st.sidebar.selectbox("स्टॉप-लॉस मोड", ["mother", "inside"])
-MAX_RISK_PCT = st.sidebar.number_input("अधिकतम जोखिम चेतावनी (%)", 1, 30, 10)
 CAPITAL = st.sidebar.number_input("कुल पूँजी (₹)", 10000, 10000000, 500000, step=50000)
 RISK_PER_TRADE_PCT = st.sidebar.number_input("प्रति ट्रेड जोखिम (%)", 0.5, 5.0, 1.0, step=0.5)
 
+# ---------------- सिंबल पार्सर (पूरी तरह साफ़ करने वाला) ----------------
 def parse_symbols(raw_text: str) -> list[str]:
-    names = []
-    for x in raw_text.replace(",", " ").split():
-        x = x.strip().upper().replace("NSE:", "").replace("BSE:", "")
-        if x.endswith(".NS") or x.endswith(".BO"):
-            x = x[:-3]
-        names.append(x)
-    skip = {"SYMBOL", "SYMBOLS", "TICKER", "TICKERS", ""}
-    seen, clean = set(), []
-    for n in names:
-        if n not in skip and n not in seen:
-            seen.add(n)
-            clean.append(n)
+    clean = []
+    seen = set()
+    skip = {"SYMBOL", "SYMBOLS", "TICKER", "TICKERS", "NSE", "BSE", "EQ", "BE", ""}
+    for token in re.split(r"[\s,;|]+", raw_text):
+        s = token.strip().upper()
+        s = s.replace("NSE:", "").replace("BSE:", "")
+        if s.endswith(".NS") or s.endswith(".BO"):
+            s = s[:-3]
+        if s and s not in skip and s not in seen and re.match(r"^[A-Z0-9&-]+$", s):
+            seen.add(s)
+            clean.append(s)
     return clean
 
 @st.cache_data(ttl=86400)
@@ -82,7 +83,7 @@ source_option = st.radio(
 symbols = []
 if source_option == "ऑटो-लोड लिस्ट (Nifty 500 / GitHub)":
     symbols = load_default_symbols()
-    st.success(f"✅ कुल **{len(symbols)} स्टॉक्स** लोड हो गए हैं।")
+    st.success(f"✅ कुल **{len(symbols)} स्टॉक्स** लोड हो गए हैं। (उदाहरण: {', '.join(symbols[:5])})")
 else:
     col1, col2 = st.columns(2)
     with col1:
@@ -97,6 +98,7 @@ else:
         raw_text += " " + uploaded_file.getvalue().decode("utf-8-sig")
     symbols = parse_symbols(raw_text)
 
+# ---------------- डेटा और एनालिसिस लॉजिक ----------------
 @st.cache_data(ttl=3600)
 def load_data(symbol: str, suffix: str) -> pd.DataFrame | None:
     df = yf.download(symbol + suffix, period="2y", interval="1d", auto_adjust=False, progress=False)
@@ -135,9 +137,7 @@ def spike_metrics(df: pd.DataFrame, i: int) -> dict | None:
 
     return {
         "vol_x_avg": float(ratio),
-        "vol_x_6m_high": float(vol.iloc[i] / history.max()),
         "move_pct": float(move),
-        "base_range_pct": float((base["High"].max() - base_low) / base_low * 100),
     }
 
 def analyze(df: pd.DataFrame) -> dict | None:
@@ -231,6 +231,7 @@ def analyze(df: pd.DataFrame) -> dict | None:
     candidates.sort(key=lambda c: (c["stage"] != "match", c["days_ago"]))
     return next(iter(candidates))
 
+# ---------------- स्कैन बटन ----------------
 if st.button("🚀 स्कैन शुरू करें", type="primary"):
     if not symbols:
         st.warning("कृपया कम से कम एक स्टॉक सिंबल डालें।")
@@ -251,7 +252,3 @@ if st.button("🚀 स्कैन शुरू करें", type="primary"):
                 if r:
                     row = {"symbol": sym, **r}
                     (matches if r["stage"] == "match" else watch).append(row)
-            except Exception:
-                no_data.append(sym)
-
-        status_text.text("✅ स्कैन पूरा हुआ!")
