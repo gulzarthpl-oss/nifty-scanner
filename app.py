@@ -12,7 +12,6 @@ st.set_page_config(page_title="Combined Stock Scanner", layout="wide")
 st.title("📈 कंबाइंड स्टॉक स्कैनर (वॉल्यूम स्पाइक + इनसाइड बार्स)")
 st.caption("यह सिर्फ़ शैक्षणिक/रिसर्च टूल है, निवेश सलाह नहीं।")
 
-# ---------------- साइडबार सेटिंग्स ----------------
 st.sidebar.header("⚙️ स्कैनर सेटिंग्स")
 
 st.sidebar.subheader("1. स्पाइक कैंडल (मदर बार)")
@@ -39,7 +38,6 @@ STOP_MODE = st.sidebar.selectbox("स्टॉप-लॉस मोड", ["mother
 CAPITAL = st.sidebar.number_input("कुल पूँजी (₹)", 10000, 10000000, 500000, step=50000)
 RISK_PER_TRADE_PCT = st.sidebar.number_input("प्रति ट्रेड जोखिम (%)", 0.5, 5.0, 1.0, step=0.5)
 
-# ---------------- सिंबल पार्सर (पूरी तरह साफ़ करने वाला) ----------------
 def parse_symbols(raw_text: str) -> list[str]:
     clean = []
     seen = set()
@@ -98,7 +96,6 @@ else:
         raw_text += " " + uploaded_file.getvalue().decode("utf-8-sig")
     symbols = parse_symbols(raw_text)
 
-# ---------------- डेटा और एनालिसिस लॉजिक ----------------
 @st.cache_data(ttl=3600)
 def load_data(symbol: str, suffix: str) -> pd.DataFrame | None:
     df = yf.download(symbol + suffix, period="2y", interval="1d", auto_adjust=False, progress=False)
@@ -231,7 +228,6 @@ def analyze(df: pd.DataFrame) -> dict | None:
     candidates.sort(key=lambda c: (c["stage"] != "match", c["days_ago"]))
     return next(iter(candidates))
 
-# ---------------- स्कैन बटन ----------------
 if st.button("🚀 स्कैन शुरू करें", type="primary"):
     if not symbols:
         st.warning("कृपया कम से कम एक स्टॉक सिंबल डालें।")
@@ -251,4 +247,11 @@ if st.button("🚀 स्कैन शुरू करें", type="primary"):
                 r = analyze(df)
                 if r:
                     row = {"symbol": sym, **r}
-                    (matches if r["stage"] == "match" else watch).append(row)
+                    if r["stage"] == "match":
+                        matches.append(row)
+                    else:
+                        watch.append(row)
+            except Exception:
+                no_data.append(sym)
+
+        status_text.text("✅ स्कैन पूरा हुआ!")
