@@ -11,7 +11,6 @@ st.set_page_config(page_title="Combined Stock Scanner", layout="wide")
 st.title("📈 कंबाइंड स्टॉक स्कैनर (वॉल्यूम स्पाइक + इनसाइड बार्स)")
 st.caption("यह सिर्फ़ शैक्षणिक/रिसर्च टूल है, निवेश सलाह नहीं।")
 
-# ---------------- साइडबार सेटिंग्स ----------------
 st.sidebar.header("⚙️ स्कैनर सेटिंग्स")
 
 st.sidebar.subheader("1. स्पाइक कैंडल (मदर बार)")
@@ -38,13 +37,12 @@ STOP_MODE = st.sidebar.selectbox("स्टॉप-लॉस मोड", ["mother
 CAPITAL = st.sidebar.number_input("कुल पूँजी (₹)", 10000, 10000000, 500000, step=50000)
 RISK_PER_TRADE_PCT = st.sidebar.number_input("प्रति ट्रेड जोखिम (%)", 0.5, 5.0, 1.0, step=0.5)
 
-# ---------------- सिंबल पार्सर और डिफ़ॉल्ट लिस्ट ----------------
 def parse_symbols(raw_text: str) -> list[str]:
     names = []
     for x in raw_text.replace(",", " ").split():
         x = x.strip().upper().replace("NSE:", "").replace("BSE:", "")
         if x.endswith(".NS") or x.endswith(".BO"):
-            x = x.rsplit(".", 1)[0]
+            x = x.rsplit(".", 1)
         names.append(x)
     skip = {"SYMBOL", "SYMBOLS", "TICKER", "TICKERS", ""}
     seen, clean = set(), []
@@ -56,14 +54,12 @@ def parse_symbols(raw_text: str) -> list[str]:
 
 @st.cache_data(ttl=86400)
 def load_default_symbols() -> list[str]:
-    # 1. पहले अपनी GitHub रिपॉज़िटरी में symbols.txt देखें
     for fname in ["symbols.txt", "symbols.csv"]:
         if os.path.exists(fname):
             with open(fname, "r", encoding="utf-8-sig") as f:
                 syms = parse_symbols(f.read())
                 if syms:
                     return syms
-    # 2. बैकअप: पब्लिक GitHub मिरर से Nifty 500 / Total Market लाएँ (बिना 403 एरर)
     try:
         url = "https://githubusercontent.com"
         r = requests.get(url, timeout=10)
@@ -97,12 +93,10 @@ else:
         raw_text += " " + uploaded_file.getvalue().decode("utf-8-sig")
     symbols = parse_symbols(raw_text)
 
-# ---------------- बल्क डेटा डाउनलोड (तेज़ और सुरक्षित) ----------------
 @st.cache_data(ttl=3600)
 def fetch_all_data(sym_list: tuple[str, ...], suffix: str) -> dict[str, pd.DataFrame]:
     tickers = [s + suffix for s in sym_list]
     data_map = {}
-    # एक बार में 100 स्टॉक्स का बैच डाउनलोड करें (Yahoo Finance ब्लॉक नहीं करेगा)
     batch_size = 100
     for start in range(0, len(tickers), batch_size):
         batch = tickers[start:start + batch_size]
@@ -110,7 +104,7 @@ def fetch_all_data(sym_list: tuple[str, ...], suffix: str) -> dict[str, pd.DataF
         if raw is None or raw.empty:
             continue
         if len(batch) == 1:
-            sym = batch[0].replace(suffix, "")
+            sym = batch.replace(suffix, "")
             df = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
             if not df.empty:
                 data_map[sym] = df
@@ -161,7 +155,7 @@ def analyze(df: pd.DataFrame) -> dict | None:
     df = df.copy()
     df["ema"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
     df = df.reset_index()
-    date_col = df.columns[0]
+    date_col = df.columns
     H, L, C, V = df["High"], df["Low"], df["Close"], df["Volume"]
     last = len(df) - 1
 
@@ -244,8 +238,19 @@ def analyze(df: pd.DataFrame) -> dict | None:
     if not candidates:
         return None
     candidates.sort(key=lambda c: (c["stage"] != "match", c["days_ago"]))
-    return candidates[0]
+    return candidates
 
-# ---------------- स्कैन बटन ----------------
 if st.button("🚀 स्कैन शुरू करें", type="primary"):
     if not symbols:
+        st.warning("कृपया कम से कम एक स्टॉक सिंबल चुनें।")
+    else:
+        with st.spinner(f"⏳ {len(symbols)} स्टॉक्स का डेटा डाउनलोड और स्कैन हो रहा है..."):
+            data_map = fetch_all_data(tuple(symbols), SUFFIX)
+            matches, watch, no_data = [], [], []
+
+            for sym in symbols:
+                df = data_map.get(sym)
+                if df is None or df.empty:
+                    no_data.append(sym)
+                    continue
+                r = analyze(df)
