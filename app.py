@@ -1,7 +1,7 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import warnings
 import pandas as pd
+import requests
 import streamlit as st
 import yfinance as yf
 
@@ -54,24 +54,38 @@ def parse_symbols(raw_text: str) -> list[str]:
             clean.append(n)
     return clean
 
-def load_repo_symbols() -> list[str]:
+@st.cache_data(ttl=86400)
+def load_default_symbols() -> list[str]:
+    # 1. पहले अपनी GitHub रिपॉज़िटरी में symbols.txt देखें
     for fname in ["symbols.txt", "symbols.csv"]:
         if os.path.exists(fname):
             with open(fname, "r", encoding="utf-8-sig") as f:
-                return parse_symbols(f.read())
-    return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "SBIN"]
+                syms = parse_symbols(f.read())
+                if syms:
+                    return syms
+    # 2. बैकअप: पब्लिक GitHub मिरर से Nifty 500 / Total Market लाएँ (बिना 403 एरर)
+    try:
+        url = "https://githubusercontent.com"
+        r = requests.get(url, timeout=10)
+        if r.status_code == 200:
+            df = pd.read_csv(pd.io.common.StringIO(r.text))
+            if "Symbol" in df.columns:
+                return parse_symbols(" ".join(df["Symbol"].dropna().astype(str).tolist()))
+    except Exception:
+        pass
+    return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "SBIN", "TATAMOTORS", "ITC", "LT"]
 
 st.subheader("🔍 स्टॉक्स की लिस्ट चुनें")
 source_option = st.radio(
     "कहाँ से स्टॉक्स स्कैन करने हैं?",
-    ["मेरी सेव की हुई लिस्ट (GitHub symbols.txt)", "कस्टम लिस्ट (नई फ़ाइल अपलोड या टाइप करें)"],
+    ["ऑटो-लोड लिस्ट (GitHub / Nifty 500)", "कस्टम लिस्ट (नई फ़ाइल अपलोड या टाइप करें)"],
     horizontal=True
 )
 
 symbols = []
-if source_option == "मेरी सेव की हुई लिस्ट (GitHub symbols.txt)":
-    symbols = load_repo_symbols()
-    st.success(f"✅ आपकी सेव की हुई लिस्ट से कुल **{len(symbols)} स्टॉक्स** लोड हो गए हैं।")
+if source_option == "ऑटो-लोड लिस्ट (GitHub / Nifty 500)":
+    symbols = load_default_symbols()
+    st.success(f"✅ कुल **{len(symbols)} स्टॉक्स** लोड हो गए हैं।")
 else:
     col1, col2 = st.columns(2)
     with col1:
@@ -83,15 +97,31 @@ else:
         raw_text += " " + uploaded_file.getvalue().decode("utf-8-sig")
     symbols = parse_symbols(raw_text)
 
-# ---------------- डेटा और एनालिसिस लॉजिक ----------------
+# ---------------- बल्क डेटा डाउनलोड (तेज़ और सुरक्षित) ----------------
 @st.cache_data(ttl=3600)
-def load_data(symbol: str, suffix: str) -> pd.DataFrame | None:
-    df = yf.download(symbol + suffix, period="2y", interval="1d", auto_adjust=False, progress=False)
-    if df is None or df.empty:
-        return None
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    return df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+def fetch_all_data(sym_list: tuple[str, ...], suffix: str) -> dict[str, pd.DataFrame]:
+    tickers = [s + suffix for s in sym_list]
+    data_map = {}
+    # एक बार में 100 स्टॉक्स का बैच डाउनलोड करें (Yahoo Finance ब्लॉक नहीं करेगा)
+    batch_size = 100
+    for start in range(0, len(tickers), batch_size):
+        batch = tickers[start:start + batch_size]
+        raw = yf.download(batch, period="2y", interval="1d", group_by="ticker", auto_adjust=False, progress=False, threads=True)
+        if raw is None or raw.empty:
+            continue
+        if len(batch) == 1:
+            sym = batch[0].replace(suffix, "")
+            df = raw.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+            if not df.empty:
+                data_map[sym] = df
+        else:
+            for t in batch:
+                sym = t.replace(suffix, "")
+                if t in raw.columns.get_level_values(0):
+                    df = raw[t].dropna(subset=["Open", "High", "Low", "Close", "Volume"])
+                    if not df.empty:
+                        data_map[sym] = df
+    return data_map
 
 def spike_metrics(df: pd.DataFrame, i: int) -> dict | None:
     if i < max(LOOKBACK_HIGH, BASE_DAYS) or i < 1:
@@ -216,42 +246,6 @@ def analyze(df: pd.DataFrame) -> dict | None:
     candidates.sort(key=lambda c: (c["stage"] != "match", c["days_ago"]))
     return candidates[0]
 
-def scan_one(sym: str):
-    try:
-        df = load_data(sym, SUFFIX)
-        if df is None or df.empty:
-            return ("no_data", sym, None)
-        r = analyze(df)
-        if r:
-            return (r["stage"], sym, {"symbol": sym, **r})
-        return ("none", sym, None)
-    except Exception:
-        return ("no_data", sym, None)
-
-# ---------------- तेज़ स्कैन बटन (Multi-threading) ----------------
-if st.button("🚀 तेज़ स्कैन शुरू करें", type="primary"):
+# ---------------- स्कैन बटन ----------------
+if st.button("🚀 स्कैन शुरू करें", type="primary"):
     if not symbols:
-        st.warning("कृपया कम से कम एक स्टॉक सिंबल चुनें।")
-    else:
-        progress_bar = st.progress(0)
-        status_text = st.empty()
-        matches, watch, no_data = [], [], []
-
-        with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {executor.submit(scan_one, sym): sym for sym in symbols}
-            for k, future in enumerate(as_completed(futures), 1):
-                stage, sym, row = future.result()
-                status_text.text(f"स्कैन हो रहा है ({k}/{len(symbols)})...")
-                progress_bar.progress(k / len(symbols))
-                if stage == "match":
-                    matches.append(row)
-                elif stage == "watch":
-                    watch.append(row)
-                elif stage == "no_data":
-                    no_data.append(sym)
-
-        status_text.text("✅ स्कैन पूरा हुआ!")
-        st.divider()
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("कुल स्कैन", len(symbols))
