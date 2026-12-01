@@ -11,17 +11,17 @@ st.set_page_config(page_title="Combined Stock Scanner", layout="wide")
 st.title("📈 कंबाइंड स्टॉक स्कैनर (वॉल्यूम स्पाइक + इनसाइड बार्स)")
 st.caption("यह सिर्फ़ शैक्षणिक/रिसर्च टूल है, निवेश सलाह नहीं।")
 
-# ---------------- साइडबार सेटिंग्स ----------------
+# ---------------- साइडबार सेटिंग्स (UI से बदलने के लिए) ----------------
 st.sidebar.header("⚙️ स्कैनर सेटिंग्स")
 
 st.sidebar.subheader("1. स्पाइक कैंडल (मदर बार)")
 SUFFIX = st.sidebar.selectbox("एक्सचेंज", [".NS", ".BO"], index=0)
 LOOKBACK_BARS = st.sidebar.number_input("आख़िरी कितने दिनों में स्पाइक देखें", 1, 30, 10)
 BASE_DAYS = st.sidebar.number_input("Neglected बेसलाइन दिन", 20, 120, 60)
-VOL_MULTIPLE = st.sidebar.number_input("वॉल्यूम गुना (Baseline Avg का)", 1.0, 10.0, 2.5, step=0.5)
+VOL_MULTIPLE = st.sidebar.number_input("वॉल्यूम गुना (Baseline Avg का)", 1.5, 10.0, 3.0, step=0.5)
 LOOKBACK_HIGH = st.sidebar.number_input("कितने दिनों का हाई वॉल्यूम", 30, 252, 126)
 MAX_BASE_RANGE = st.sidebar.slider("अधिकतम बेस प्राइस रेंज (%)", 10, 100, 50) / 100.0
-MIN_PRICE_MOVE = st.sidebar.number_input("स्पाइक दिन न्यूनतम तेजी (%)", 0.5, 20.0, 2.5, step=0.5)
+MIN_PRICE_MOVE = st.sidebar.number_input("स्पाइक दिन न्यूनतम तेजी (%)", 1.0, 20.0, 3.0, step=0.5)
 CLOSE_POS_MIN = st.sidebar.slider("क्लोज़ पोज़िशन (0.5 = ऊपरी आधा)", 0.1, 1.0, 0.5, step=0.1)
 
 st.sidebar.subheader("2. इनसाइड बार्स और ट्रेंड")
@@ -35,10 +35,11 @@ EMA_RISING = st.sidebar.checkbox("EMA ऊपर चढ़ रही हो", val
 
 st.sidebar.subheader("3. जोखिम प्रबंधन (Risk)")
 STOP_MODE = st.sidebar.selectbox("स्टॉप-लॉस मोड", ["mother", "inside"])
+MAX_RISK_PCT = st.sidebar.number_input("अधिकतम जोखिम चेतावनी (%)", 1, 30, 10)
 CAPITAL = st.sidebar.number_input("कुल पूँजी (₹)", 10000, 10000000, 500000, step=50000)
 RISK_PER_TRADE_PCT = st.sidebar.number_input("प्रति ट्रेड जोखिम (%)", 0.5, 5.0, 1.0, step=0.5)
 
-# ---------------- सिंबल पार्सर और डिफ़ॉल्ट लिस्ट ----------------
+# ---------------- सिंबल पार्सर और ऑटो-लोडेड लिस्ट ----------------
 def parse_symbols(raw_text: str) -> list[str]:
     names = []
     for x in raw_text.replace(",", " ").split():
@@ -73,15 +74,15 @@ def load_default_symbols() -> list[str]:
         pass
     return ["RELIANCE", "TCS", "INFY", "HDFCBANK", "SBIN", "TATAMOTORS", "ITC", "LT"]
 
-st.subheader("🔍 स्टॉक्स की लिस्ट चुनें")
+st.subheader("🔍 स्टॉक्स चुनें")
 source_option = st.radio(
     "कहाँ से स्टॉक्स स्कैन करने हैं?",
-    ["ऑटो-लोड लिस्ट (GitHub / Nifty 500)", "कस्टम लिस्ट (नई फ़ाइल अपलोड या टाइप करें)"],
+    ["ऑटो-लोड लिस्ट (Nifty 500 / GitHub)", "कस्टम लिस्ट (फ़ाइल अपलोड या टाइप करें)"],
     horizontal=True
 )
 
 symbols = []
-if source_option == "ऑटो-लोड लिस्ट (GitHub / Nifty 500)":
+if source_option == "ऑटो-लोड लिस्ट (Nifty 500 / GitHub)":
     symbols = load_default_symbols()
     st.success(f"✅ कुल **{len(symbols)} स्टॉक्स** लोड हो गए हैं।")
 else:
@@ -89,46 +90,25 @@ else:
     with col1:
         uploaded_file = st.file_uploader("Symbols की .txt या .csv फ़ाइल अपलोड करें", type=["txt", "csv"])
     with col2:
-        manual_symbols = st.text_area("स्टॉक के नाम लिखें", value="RELIANCE, TCS, INFY, HDFCBANK, SBIN")
+        manual_symbols = st.text_area(
+            "या सीधे स्टॉक के नाम लिखें (कॉमा या स्पेस से अलग करें)",
+            value="RELIANCE, TCS, INFY, HDFCBANK, SBIN, TATAMOTORS, ITC, LT"
+        )
     raw_text = manual_symbols
     if uploaded_file is not None:
         raw_text += " " + uploaded_file.getvalue().decode("utf-8-sig")
     symbols = parse_symbols(raw_text)
 
-# ---------------- सुरक्षित बैच डेटा डाउनलोड ----------------
+# ---------------- बिल्कुल पहले वाले कोड का डेटा और एनालिसिस लॉजिक ----------------
 @st.cache_data(ttl=3600)
-def download_batch(batch_tickers: tuple[str, ...], suffix: str) -> dict[str, pd.DataFrame]:
-    batch_map = {}
-    try:
-        raw = yf.download(
-            list(batch_tickers),
-            period="1y",
-            interval="1d",
-            group_by="ticker",
-            auto_adjust=False,
-            progress=False,
-        )
-        if raw is None or raw.empty:
-            return batch_map
-        for t in batch_tickers:
-            sym = t.replace(suffix, "")
-            try:
-                if isinstance(raw.columns, pd.MultiIndex):
-                    if t not in raw.columns.get_level_values(0):
-                        continue
-                    df = raw[t]
-                else:
-                    df = raw
-                df = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-                if not df.empty:
-                    batch_map[sym] = df
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return batch_map
+def load_data(symbol: str, suffix: str) -> pd.DataFrame | None:
+    df = yf.download(symbol + suffix, period="2y", interval="1d", auto_adjust=False, progress=False)
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
 
-# ---------------- एनालिसिस लॉजिक ----------------
 def spike_metrics(df: pd.DataFrame, i: int) -> dict | None:
     if i < max(LOOKBACK_HIGH, BASE_DAYS) or i < 1:
         return None
@@ -158,7 +138,9 @@ def spike_metrics(df: pd.DataFrame, i: int) -> dict | None:
 
     return {
         "vol_x_avg": float(ratio),
+        "vol_x_6m_high": float(vol.iloc[i] / history.max()),
         "move_pct": float(move),
+        "base_range_pct": float((base["High"].max() - base_low) / base_low * 100),
     }
 
 def analyze(df: pd.DataFrame) -> dict | None:
@@ -255,10 +237,17 @@ def analyze(df: pd.DataFrame) -> dict | None:
 # ---------------- स्कैन बटन ----------------
 if st.button("🚀 स्कैन शुरू करें", type="primary"):
     if not symbols:
-        st.warning("कृपया कम से कम एक स्टॉक सिंबल चुनें।")
+        st.warning("कृपया कम से कम एक स्टॉक सिंबल डालें।")
     else:
         progress_bar = st.progress(0)
         status_text = st.empty()
-        data_map = {}
-        batch_size = 25
-        tickers = [s + SUFFIX for s in symbols]
+        matches, watch, no_data = [], [], []
+
+        for k, sym in enumerate(symbols, 1):
+            status_text.text(f"स्कैन हो रहा है ({k}/{len(symbols)}): {sym}")
+            progress_bar.progress(k / len(symbols))
+            try:
+                df = load_data(sym, SUFFIX)
+                if df is None or df.empty:
+                    no_data.append(sym)
+                    continue
